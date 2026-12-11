@@ -19,7 +19,8 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    # Fork releases (v0.21.1-fork.*) are cut by scripts/release-fork.sh, not here.
+    tags: ["v*", "!v*-fork.*"]
   pull_request:
 
 permissions:
