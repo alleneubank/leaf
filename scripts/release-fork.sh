@@ -100,11 +100,8 @@ awk -v base="$BASE" -v ver="$VERSION" '
   !done && $0 == "version = \"" base "\"" { print "version = \"" ver "\""; done = 1; next }
   { print }' "$WORK/src/Cargo.toml" > "$WORK/src/Cargo.toml.new"
 mv "$WORK/src/Cargo.toml.new" "$WORK/src/Cargo.toml"
-awk -v base="$BASE" -v ver="$VERSION" '
-  $0 == "name = \"leaf-reader\"" { hit = 1 }
-  hit && $0 == "version = \"" base "\"" { print "version = \"" ver "\""; hit = 0; next }
-  { print }' "$WORK/src/Cargo.lock" > "$WORK/src/Cargo.lock.new"
-mv "$WORK/src/Cargo.lock.new" "$WORK/src/Cargo.lock"
+# Cargo updates every package inheriting the stamped workspace version.
+(cd "$WORK/src" && RUSTUP_TOOLCHAIN="$FORK_RUST_TOOLCHAIN" cargo update --workspace)
 grep -q "^version = \"$VERSION\"\$" "$WORK/src/Cargo.toml" || die "could not stamp the version into Cargo.toml (expected version = \"$BASE\")."
 [[ "$(grep -A1 '^name = "leaf-reader"$' "$WORK/src/Cargo.lock" | tail -1)" == "version = \"$VERSION\"" ]] \
   || die "could not stamp the version into Cargo.lock for leaf-reader."

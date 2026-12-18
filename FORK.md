@@ -1,6 +1,6 @@
 # This fork
 
-alleneubank/leaf carries upstream's `main` plus one `[fork]` commit: `scripts/release-fork.sh`, this file, and a tag filter in `.github/workflows/release.yml` so a `v*-fork.*` tag does not run upstream's release workflow here.
+alleneubank/leaf carries upstream `a13db0b` plus [Render Markdown SVGs at display width](https://github.com/DeepanshuMishraa/leaf/pull/199) and fork release tooling: `scripts/release-fork.sh`, this file, and a tag filter in `.github/workflows/release.yml` so a `v*-fork.*` tag does not run upstream's release workflow here.
 
 Remotes: `origin` is upstream (DeepanshuMishraa/leaf), `fork` is this repository.
 
