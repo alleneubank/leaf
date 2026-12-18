@@ -37,19 +37,47 @@ local DEFAULT_PATH = table.concat({
   "/bin",
 }, ":")
 
--- Runs leaf on the host, installing it with cargo when it isn't there.
-local BOOTSTRAP = [[
+local HOST_LEAF = [[
 leaf=$(command -v leaf 2>/dev/null || true)
 [ -n "$leaf" ] || leaf="$HOME/.cargo/bin/leaf"
+]]
+
+-- Runs leaf on the host, installing it with cargo when it isn't there.
+local BOOTSTRAP = HOST_LEAF .. [[
 if [ ! -x "$leaf" ]; then
+  install_source=${LEAF_REX_INSTALL_SOURCE:-registry}
+  case "$install_source" in
+    registry|github-first) ;;
+    none)
+      printf 'Automatic installation is off. Install Leaf on the host and retry.\n'
+      printf 'Press enter to close.'; read -r _; exit 1 ;;
+    *)
+      printf 'Set LEAF_REX_INSTALL_SOURCE to registry, github-first or none on the host and retry.\n'
+      printf 'Press enter to close.'; read -r _; exit 1 ;;
+  esac
   cargo=$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")
   if [ ! -x "$cargo" ]; then
     printf 'leaf isn'"'"'t on %s, and cargo isn'"'"'t either.\n' "$(uname -n)"
-    printf 'Install Rust from https://rustup.rs, then: cargo install leaf-reader\n'
+    printf 'Install Rust from https://rustup.rs, then retry. Or install Leaf on the host first.\n'
     printf 'Press enter to close.'; read -r _; exit 1
   fi
-  printf 'leaf isn'"'"'t on %s yet. Installing it with cargo install leaf-reader…\n' "$(uname -n)"
-  if ! "$cargo" install leaf-reader; then
+  install_leaf() {
+    if [ "$install_source" = github-first ]; then
+      repo=https://github.com/DeepanshuMishraa/leaf
+      if command -v curl >/dev/null 2>&1 &&
+         release=$(curl -q --proto '=https' -fsSIL --max-time 10 -o /dev/null -w '%{url_effective}' "$repo/releases/latest"); then
+        tag=${release##*/}
+        if [ "$release" = "$repo/releases/tag/$tag" ] && printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+          printf 'Installing leaf %s on %s with Cargo…\n' "$tag" "$(uname -n)"
+          "$cargo" install leaf-reader --locked --git "$repo" --tag "$tag" && return 0
+        fi
+      fi
+      printf 'Could not install the GitHub release. The registry version may be older.\n'
+    fi
+    printf 'Installing leaf on %s from the Cargo registry…\n' "$(uname -n)"
+    "$cargo" install leaf-reader
+  }
+  if ! install_leaf; then
     printf '\nleaf couldn'"'"'t be built here. The output above says why.\n'
     printf 'Press enter to close.'; read -r _; exit 1
   fi
@@ -57,10 +85,61 @@ fi
 exec "$leaf" "$@"
 ]]
 
+-- Trust rules for the commands leaf reports with OSC 7577 (Program Resume),
+-- so Rex starts a reader, diff, pull request, Git workspace, whiteboard or
+-- docs page again after it restarts. Each rule trusts one command shape with
+-- nothing after it. Others, such as a diff with options, need your own rule.
+-- `setup({ resume = false })` leaves them out.
+local function trust_resume()
+  if WINDOWS or type(rex.set) ~= "function" or type(rex.match) ~= "table" then return end
+  local match = rex.match
+  local home = os.getenv("HOME")
+  local file = { match.name }
+  if home ~= nil and home ~= "" and type(match.under) == "function" then
+    local ok, under = pcall(match.under, home)
+    if ok then file[#file + 1] = under end
+  end
+  local rules = {
+    ["leaf-home"] = { { "leaf" } },
+    ["leaf-diff"] = { { "leaf", "diff" } },
+    ["leaf-git"] = { { "leaf", "git" } },
+    ["leaf-pr"] = { { "leaf", "pr" }, { "leaf", "pr", match.id } },
+  }
+  -- `leaf docs --here` reports one argument per word of its query. A word
+  -- with characters `match.name` refuses, such as `get()`, needs your own rule.
+  rules["leaf-docs"] = {}
+  for words = 1, 4 do
+    local docs = { "leaf", "docs", "--here" }
+    for _ = 1, words do docs[#docs + 1] = match.name end
+    rules["leaf-docs"][words] = docs
+  end
+  for i, path in ipairs(file) do
+    rules["leaf-file-" .. i] = { { "leaf", path } }
+    rules["leaf-open-" .. i] = { { "leaf", "open", path } }
+    -- `leaf open --browser report.pdf` and the like pick a viewer for one file.
+    rules["leaf-viewer-" .. i] = {
+      { "leaf", "--browser", path },
+      { "leaf", "--reader", path },
+      { "leaf", "open", "--browser", path },
+      { "leaf", "open", "--reader", path },
+    }
+    rules["leaf-git-" .. i] = { { "leaf", "git", path } }
+    rules["leaf-board-" .. i] = { { "leaf", "board", path } }
+  end
+  for name, commands in pairs(rules) do
+    for n, command in ipairs(commands) do
+      local key = "resume.trust." .. name .. (n > 1 and ("-" .. n) or "")
+      local ok, err = pcall(rex.set, key, { command = command })
+      if not ok then rex.log("warn", "leaf: couldn't add " .. key .. ": " .. tostring(err)) end
+    end
+  end
+end
+
 function M.setup(opts)
   opts = opts or {}
   local bin = opts.bin or { "leaf" }
   if type(bin) == "string" then bin = { bin } end
+  if opts.resume ~= false then trust_resume() end
   local env = {}
   if opts.path ~= nil or not WINDOWS then env.PATH = opts.path or DEFAULT_PATH end
 
@@ -138,7 +217,7 @@ function M.setup(opts)
     local _, err = rex.exec.start(argv("rex", "place", ctx.block_id, label, "--", ...),
       { env = merged, detach = true })
     if err ~= nil then
-      error("leaf: couldn't start leaf (" .. tostring(err) .. "). Install it with `cargo install leaf-reader`.", 0)
+      error("leaf: couldn't start leaf (" .. tostring(err) .. "). Install it with `cargo install leaf-reader --locked --git https://github.com/DeepanshuMishraa/leaf`.", 0)
     end
   end
 
@@ -319,9 +398,52 @@ function M.setup(opts)
     rex.session.focus_block{ block_id = block_id }
   end
 
+  -- Rex loads the palette on the client. Older versions of leaf don't have
+  -- an extension list, so keep their built-in actions.
+  local extensions = type(rex.json) == "table"
+    and leaf_json("extension", "list", "--installed", "--json")
+  local builtins, commands = {}, {}
+  local opens_files = false
+  for _, item in ipairs(extensions or {}) do
+    if type(item) == "table" and type(item.id) == "string" then
+      local active = item.enabled == true and item.installed == true
+      if item.kind == "builtin" then
+        builtins[item.id] = active
+        if active and item.opens_files then opens_files = true end
+      elseif item.kind == "community" and active and #item.id <= 64 and item.id:match("^[a-z][a-z0-9-]*$") then
+        commands[#commands + 1] = {
+          id = item.id,
+          title = item.id,
+          subtitle = type(item.description) == "string" and item.description:gsub("%c", " ") or "",
+          prompts = type(item.prompts) == "table" and item.prompts or {},
+        }
+      end
+    end
+  end
+
+  local function on_mac()
+    local file = io.open("/System/Library/CoreServices/SystemVersion.plist", "r")
+    if file == nil then return false end
+    file:close()
+    return true
+  end
+
+  local function enabled(feature)
+    return not feature or not extensions or builtins[feature] == true
+      or (feature == "open" and (opens_files or builtins.reader == true))
+      or (feature == "sim" and not on_mac())
+  end
+
+  local function action(feature, spec)
+    if not enabled(feature) then return end
+    rex.action(spec)
+    local key = opts.keys and opts.keys[spec.name:match("^leaf_(.+)$")]
+    if key then rex.bind(key, spec.name) end
+  end
+
   -- Opening -----------------------------------------------------------------
 
-  rex.action{
+  action("browser", {
     name = "leaf_browser",
     title = "Leaf: Open Browser",
     description = "Open Terminal Browser in a pane beside this one, or use WebKit on macOS if it isn't installed.",
@@ -338,19 +460,12 @@ function M.setup(opts)
         open_pane(ctx, "browser", pane_command(ctx, "browser"), cwd(ctx))
       end
     end,
-  }
+  })
 
   -- The simulator pane runs on macOS only, and only once `leaf sim install`
   -- has downloaded its 3D iPhones and set `[simulator] enabled = true` in
   -- leaf's config. Until then the palette offers the install instead; after
   -- it, leaf has Rex reload this file.
-  local function on_mac()
-    local file = io.open("/System/Library/CoreServices/SystemVersion.plist", "r")
-    if file == nil then return false end
-    file:close()
-    return true
-  end
-
   -- Asks leaf, which reads config.toml with its own TOML parser, so any
   -- way of writing `[simulator] enabled = true` counts the same here.
   local function simulator_enabled()
@@ -369,7 +484,7 @@ if [ "$status" -ne 0 ]; then
   read -r _
 fi
 exit "$status"
-]], "leaf-sim-open" }
+]], "leaf" }
     for _, word in ipairs(command) do out[#out + 1] = word end
     return out
   end
@@ -456,12 +571,12 @@ exit "$status"
     return nil
   end
 
-  -- Offered on every client: in a session on a remote host it runs there,
-  -- whether or not this client has the simulator set up (a client that isn't
-  -- a Mac never does, and has no 3D models to install).
-  local set_up = on_mac() and simulator_enabled()
+  -- A client with the extension enabled can open a simulator on a remote
+  -- host whether or not this client has the simulator set up.
+  local can_install = enabled("sim") and on_mac()
+  local set_up = can_install and simulator_enabled()
   do
-    rex.action{
+    action("sim", {
       name = "leaf_simulator",
       title = "Leaf: Open Simulator…",
       description = "Choose iOS or Android, then an installed simulator, and open it on a 3D phone in a pane"
@@ -485,10 +600,10 @@ exit "$status"
         if udid == nil or udid == "" then udid = pick_simulator() end
         if udid ~= nil then open_simulator(ctx, udid) end
       end,
-    }
+    })
   end
-  if on_mac() and not set_up then
-    rex.action{
+  if can_install and not set_up then
+    action("sim", {
       name = "leaf_simulator_install",
       title = "Leaf: Install Simulator…",
       description = "Choose iPhone (iOS) or Android and download its 3D phone models."
@@ -507,10 +622,125 @@ exit "$status"
         for _, word in ipairs(argv("sim", "install")) do command[#command + 1] = word end
         open_pane(ctx, "simulator install", command, cwd(ctx))
       end,
-    }
+    })
   end
 
-  rex.action{
+  if extensions then
+    local function open_local_extension(ctx, label, ...)
+      open_pane(ctx, label, argv("extension", "--rex-pane", ...), cwd(ctx))
+    end
+
+    local function run_extension(ctx, id, args)
+      args = args or {}
+      if ctx.server ~= nil then
+        local run = HOST_LEAF .. 'exec "$leaf" extension run "$@"'
+        local command = { "sh", "-c", run, "leaf", id }
+        for _, arg in ipairs(args) do command[#command + 1] = arg end
+        open_pane(ctx, id or "extension", hold_on_failure(command), cwd(ctx))
+      elseif id then
+        local command = argv("extension", "--rex-pane", "run", id)
+        for _, arg in ipairs(args) do command[#command + 1] = arg end
+        open_pane(ctx, id, command, cwd(ctx))
+      else
+        open_local_extension(ctx, "extension", "run")
+      end
+    end
+
+    -- The palette passes no arguments, so it asks the questions the
+    -- extension's manifest lists under `prompts`, in order. A nonempty answer
+    -- becomes `--<name> <answer>`. Without palette prompts, or when one can't
+    -- be shown, the extension runs without them and says what it needs.
+    -- Returns nil when the person cancels.
+    local function prompt_args(command)
+      local args = {}
+      if #command.prompts == 0 or not can_ask() then return args end
+      for _, prompt in ipairs(command.prompts) do
+        if type(prompt) == "table" and type(prompt.name) == "string" and type(prompt.title) == "string" then
+          local spec = {
+            title = command.id .. ": " .. prompt.title,
+            placeholder = type(prompt.placeholder) == "string" and prompt.placeholder or nil,
+          }
+          if type(prompt.choices) == "table" and #prompt.choices > 0 then
+            spec.items = prompt.choices
+          end
+          local answer, reason = ask(spec)
+          if reason == "fallback" then return args end
+          if answer == nil then return nil end
+          if type(answer) == "string" and answer:match("%S") then
+            args[#args + 1] = "--" .. prompt.name
+            args[#args + 1] = answer:match("^%s*(.-)%s*$")
+          end
+        end
+      end
+      return args
+    end
+
+    for _, command in ipairs(commands) do
+      local id = command.id
+      local title = id:gsub("-", " "):gsub("%f[%w]%l", string.upper)
+      action(nil, {
+        name = "leaf_extension_" .. id:gsub("-", "_"),
+        title = "Leaf: " .. title,
+        description = command.subtitle,
+        category = "Leaf",
+        keywords = "leaf extension community " .. id,
+        run = function(ctx)
+          local args = prompt_args(command)
+          if args == nil then return end
+          run_extension(ctx, id, args)
+        end,
+      })
+    end
+
+    action(nil, {
+      name = "leaf_manage_extensions",
+      title = "Leaf: Manage Extensions…",
+      description = "List, install, update or remove extensions on the session host.",
+      category = "Leaf",
+      keywords = "leaf extension community list install remove update enable disable",
+      run = function(ctx)
+        if ctx.server ~= nil then
+          local manage = HOST_LEAF .. 'exec "$leaf" extension manage'
+          open_pane(ctx, "extensions", hold_on_failure({ "sh", "-c", manage, "leaf" }), cwd(ctx))
+          return
+        end
+        open_local_extension(ctx, "extensions", "manage")
+      end,
+    })
+    action(nil, {
+      name = "leaf_extension",
+      title = "Leaf: Run Extension…",
+      description = "Choose an enabled community extension installed on the session host.",
+      category = "Leaf",
+      keywords = "leaf extension community installed run",
+      run = function(ctx)
+        if ctx.server ~= nil then
+          return run_extension(ctx)
+        end
+        if #commands == 0 then
+          error("leaf: no installed community extensions are enabled."
+            .. " Run `leaf extension list --installed` to see what is installed.", 0)
+        end
+        local id, reason = ask{
+          title = "Run extension",
+          placeholder = "Search enabled community extensions",
+          items = commands,
+        }
+        if reason == "fallback" then
+          return run_extension(ctx)
+        end
+        for _, item in ipairs(commands) do
+          if item.id == id then
+            local args = prompt_args(item)
+            if args == nil then return end
+            return run_extension(ctx, id, args)
+          end
+        end
+      end,
+    })
+  end
+
+  action("open", {
     name = "leaf_open",
     title = "Leaf: Open Document…",
     description = "Open leaf's home in this pane: today's reading, a heat map of the days you read,"
@@ -535,9 +765,9 @@ exit "$status"
       end
       place(ctx, target:match("([^/\\]+)$") or "leaf", "open", target)
     end,
-  }
+  })
 
-  rex.action{
+  action("docs", {
     name = "leaf_docs",
     title = "Leaf: Open Docs…",
     description = "Read documentation by name, topic or URL in a pane beside this one.",
@@ -558,21 +788,21 @@ exit "$status"
       end
       open_pane(ctx, "docs", pane_command(ctx, "docs", "--docs-pane", query), cwd(ctx))
     end,
-  }
+  })
 
-  rex.action{
+  action("board", {
     name = "leaf_board",
     title = "Leaf: Open Whiteboard",
     description = "Start a new whiteboard in this pane's folder (beside it when busy)."
-      .. " Press @ on the board to ask your agent to draw.",
+      .. (enabled("agents") and " Press @ on the board to ask your agent to draw." or ""),
     category = "Leaf",
     keywords = "leaf whiteboard board excalidraw sketch draw diagram canvas",
     run = function(ctx)
       place(ctx, "board", "board")
     end,
-  }
+  })
 
-  rex.action{
+  action("git", {
     name = "leaf_git",
     title = "Leaf: Git Workspace",
     description = "Inspect worktrees and revisions, stage individual lines or hunks and preview the next commit.",
@@ -581,13 +811,13 @@ exit "$status"
     run = function(ctx)
       place(ctx, "git", "git")
     end,
-  }
+  })
 
-  rex.action{
+  action("diff", {
     name = "leaf_diff",
     title = "Leaf: Review Diff",
     description = "Review the working tree, a revision, a patch, or a GitHub link in this pane."
-      .. " Comments go to the agent pane with ctrl+enter.",
+      .. (enabled("agents") and " Comments go to the agent pane with ctrl+enter." or ""),
     category = "Leaf",
     keywords = "leaf diff review pull request patch git changes",
     args = { target = "string?" },
@@ -599,27 +829,27 @@ exit "$status"
         place(ctx, "diff", "diff")
       end
     end,
-  }
+  })
 
-  rex.action{
+  action("diff", {
     name = "leaf_review_staged",
     title = "Leaf: Review Staged Changes",
     description = "Review what's staged for the next commit in this pane.",
     category = "Leaf",
     keywords = "leaf diff staged index commit review",
     run = function(ctx) place(ctx, "staged", "diff", "--staged") end,
-  }
+  })
 
-  rex.action{
+  action("diff", {
     name = "leaf_review_branch",
     title = "Leaf: Review This Branch",
     description = "Review this branch against its base branch in this pane.",
     category = "Leaf",
     keywords = "leaf diff branch pull request pr review",
     run = function(ctx) place(ctx, "branch", "diff", "--branch") end,
-  }
+  })
 
-  rex.action{
+  action("plan", {
     name = "leaf_review_plan",
     title = "Leaf: Review Plan…",
     description = "Review a Markdown plan block by block: comment on, remove or replace blocks,"
@@ -630,9 +860,9 @@ exit "$status"
     run = function(ctx, args)
       place(ctx, args.target:match("([^/\\]+)$") or "plan", "plan", args.target)
     end,
-  }
+  })
 
-  rex.action{
+  action("review", {
     name = "leaf_review_changes",
     title = "Leaf: Review Changes",
     description = "Review the working tree file by file, starting from an overview of every file:"
@@ -648,9 +878,9 @@ exit "$status"
         place(ctx, "review", "review")
       end
     end,
-  }
+  })
 
-  rex.action{
+  action("pr", {
     name = "leaf_pr",
     title = "Leaf: Pull Requests & Issues",
     description = "Your open pull requests and issues across GitHub, newest first, in this"
@@ -668,9 +898,9 @@ exit "$status"
         place(ctx, "pull requests & issues", "pr")
       end
     end,
-  }
+  })
 
-  rex.action{
+  action("agents", {
     name = "leaf_agent",
     title = "Leaf: Choose Agent…",
     description = "Pick which installed agent CLI gets questions about a selection in a Leaf"
@@ -695,9 +925,9 @@ exit "$status"
       end
       popover(ctx, "Agent", pane_command(ctx, "agents"), cwd(ctx))
     end,
-  }
+  })
 
-  rex.action{
+  action("reader", {
     name = "leaf_reader_font",
     title = "Leaf: Reader Font…",
     description = "Choose an installed font for reading documents in Leaf.",
@@ -720,7 +950,7 @@ exit "$status"
       end
       popover(ctx, "Reader font", pane_command(ctx, "font", "--pick"), cwd(ctx))
     end,
-  }
+  })
 
   -- While a document or a diff is open --------------------------------------------
   --
@@ -738,13 +968,15 @@ exit "$status"
   end
 
   local open = open_kinds()
+  open.document = open.document and (opens_files or enabled("reader") or enabled("docs"))
+  open.diff = open.diff and enabled("diff")
 
   -- Rex's palette has no checkbox, so the title says whether the page is
   -- drawn edge to edge. `leaf browser bar toggle` saves the choice, every
   -- open WebKit pane picks it up, and leaf reloads this config so the
   -- title follows. Off unless leaf says it's on.
   local minimal_bar = open.minimal == true
-  rex.action{
+  action("browser", {
     name = "leaf_browser_bar",
     title = minimal_bar and "Leaf: Minimal Address Bar ✓" or "Leaf: Minimal Address Bar (Off)",
     description = minimal_bar
@@ -753,7 +985,11 @@ exit "$status"
       or "Leaf's WebKit address bar is always visible. Run to hide it until the pointer is at the top of the page.",
     category = "Leaf",
     keywords = "leaf browser address bar url chrome toolbar hide hover minimal compact omnibox",
-    run = function()
+    run = function(ctx)
+      if ctx.server ~= nil then
+        open_pane(ctx, "browser bar", pane_command(ctx, "browser", "bar", "toggle"), cwd(ctx))
+        return
+      end
       -- Detached: switching reloads this config, which would stop a command
       -- this action is still waiting on.
       local _, err = rex.exec.start(argv("browser", "bar", "toggle"), { env = env, detach = true })
@@ -761,10 +997,10 @@ exit "$status"
         error("leaf: couldn't switch the address bar (" .. tostring(err) .. "). It is unchanged.", 0)
       end
     end,
-  }
+  })
 
-  if open.document or open.diff then
-    rex.action{
+  if enabled("agents") and (open.document or open.diff) then
+    action("agents", {
       name = "leaf_ask",
       title = "Leaf: Ask Agent About Selection",
       description = "Ask the agent pane about the selection in a Leaf document or diff, sent with"
@@ -782,7 +1018,7 @@ exit "$status"
         tell(reader, "ask " .. question)
         if question == "" then focus(reader.block_id) end
       end,
-    }
+    })
     rex.bind(opts.ask_key or ASK_KEY, "leaf_ask")
   end
 
@@ -791,7 +1027,7 @@ exit "$status"
   -- Reading aloud -------------------------------------------------------------
 
   local function reader_action(spec)
-    rex.action{
+    action("aloud", {
       name = spec.name,
       title = spec.title,
       description = spec.description .. " Needs a document open in a Leaf pane.",
@@ -803,7 +1039,7 @@ exit "$status"
         tell(reader, spec.command)
         if spec.focus then focus(reader.block_id) end
       end,
-    }
+    })
   end
 
   reader_action{ name = "leaf_play", title = "Leaf: Read Aloud / Pause", command = "play",
@@ -819,7 +1055,7 @@ exit "$status"
     keywords = "skip forward", description = "Skip ahead a sentence while reading aloud." }
   reader_action{ name = "leaf_previous_sentence", title = "Leaf: Previous Sentence", command = "previous",
     keywords = "back rewind", description = "Go back a sentence while reading aloud." }
-  rex.action{
+  action("aloud", {
     name = "leaf_voice",
     title = "Leaf: Change Voice…",
     description = "Pick who reads aloud from every voice Microsoft offers, searchable by name, language or gender.",
@@ -839,7 +1075,7 @@ exit "$status"
       end
       popover(ctx, "Voice", pane_command(ctx, "voices", "--reader", reader.block_id))
     end,
-  }
+  })
 
   end -- reading_actions
 
@@ -853,7 +1089,7 @@ exit "$status"
 
   -- Off unless leaf says it's on: the classic look is the default.
   local dither = open.dither == true
-  rex.action{
+  action(nil, {
     name = "leaf_ui",
     title = dither and "Leaf: Dither UI ✓" or "Leaf: Dither UI (Off)",
     description = dither
@@ -862,7 +1098,11 @@ exit "$status"
       or "The classic look is on. Run to turn on the dithered look.",
     category = "Leaf",
     keywords = "leaf dither ui look style classic old toggle appearance theme on off",
-    run = function()
+    run = function(ctx)
+      if ctx.server ~= nil then
+        open_pane(ctx, "leaf ui", pane_command(ctx, "ui", "toggle"), cwd(ctx))
+        return
+      end
       -- Detached: switching reloads this config, which would stop a command
       -- this action is still waiting on.
       local _, err = rex.exec.start(argv("ui", "toggle"), { env = env, detach = true })
@@ -870,11 +1110,7 @@ exit "$status"
         error("leaf: couldn't switch the look (" .. tostring(err) .. "). It is unchanged.", 0)
       end
     end,
-  }
-
-  for short, key in pairs(opts.keys or {}) do
-    rex.bind(key, "leaf_" .. short)
-  end
+  })
 end
 
 return M

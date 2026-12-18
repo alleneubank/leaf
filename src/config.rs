@@ -54,6 +54,7 @@ pub const DEFAULT_MAX_IMAGE_ROWS: u16 = 28;
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub extensions: std::collections::BTreeMap<String, toml::Value>,
     pub reader: ReaderConfig,
     pub diff: DiffConfig,
     pub outline: OutlineConfig,
@@ -404,9 +405,50 @@ pub struct ReaderConfig {
     pub max_image_rows: u16,
     pub colorful_markdown: bool,
     pub hide_link_urls: bool,
+    /// What `leaf <file>` opens a PDF in.
+    pub pdf: Viewer,
+    /// What `leaf <file>` opens an HTML file in.
+    pub html: Viewer,
+}
+
+/// Where a PDF or HTML file opens: the reader, which reflows it to fit the
+/// terminal, or `leaf browser`, which keeps the page layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Viewer {
+    #[default]
+    Reader,
+    Browser,
+}
+
+/// The files `[reader] pdf` and `[reader] html` send to a viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Pdf,
+    Html,
+}
+
+impl Page {
+    /// The kind of page `path` is, by its extension in any case.
+    pub fn of(path: &Path) -> Option<Page> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "pdf" => Some(Page::Pdf),
+            "html" | "htm" | "xhtml" | "xht" => Some(Page::Html),
+            _ => None,
+        }
+    }
 }
 
 impl ReaderConfig {
+    /// The viewer `[reader] pdf` or `[reader] html` picks for `page`.
+    pub fn viewer(&self, page: Page) -> Viewer {
+        match page {
+            Page::Pdf => self.pdf,
+            Page::Html => self.html,
+        }
+    }
+
     fn check(&self) -> Result<(), String> {
         if self.max_width == 0 {
             return Err("reader.max_width must be an integer from 1 through 65535".into());
@@ -425,6 +467,8 @@ impl Default for ReaderConfig {
             max_image_rows: DEFAULT_MAX_IMAGE_ROWS,
             colorful_markdown: false,
             hide_link_urls: false,
+            pdf: Viewer::Reader,
+            html: Viewer::Reader,
         }
     }
 }
@@ -449,8 +493,7 @@ pub fn default_path() -> Option<PathBuf> {
         .map(|home| home.join("leaf").join("config.toml"))
 }
 
-/// Sets `enabled = true` under `[simulator]` in leaf's config, keeping the
-/// rest of the file as it was. Returns the file's path.
+/// Enables the simulator in leaf's config, keeping the rest of the file as it was.
 pub fn enable_simulator() -> Result<PathBuf, (PathBuf, io::Error)> {
     let path = default_path().ok_or_else(|| {
         (
@@ -461,6 +504,10 @@ pub fn enable_simulator() -> Result<PathBuf, (PathBuf, io::Error)> {
             ),
         )
     })?;
+    enable_simulator_at(path)
+}
+
+fn enable_simulator_at(path: PathBuf) -> Result<PathBuf, (PathBuf, io::Error)> {
     // A symlink (a managed dotfile) keeps pointing at the file it names:
     // that file is read and replaced. It's resolved once, so both use the
     // same file even if the link is repointed meanwhile.
@@ -476,26 +523,30 @@ pub fn enable_simulator() -> Result<PathBuf, (PathBuf, io::Error)> {
         Err(error) => return Err((path, error)),
     };
     let updated = with_simulator_enabled(&text);
+    check_simulator_enabled(&updated).map_err(|why| {
+        (
+            path.clone(),
+            io::Error::other(format!(
+                "{why}\nThe file is unchanged. Fix the settings, then run `leaf config check`."
+            )),
+        )
+    })?;
     if updated != text {
-        // The edit works line by line; a file it can't read the same way
-        // as leaf does (an inline `simulator = { … }`, or a file that was
-        // already broken) is left alone rather than broken.
-        if !simulator_enabled_in(&updated) {
-            return Err((
-                path,
-                io::Error::other(
-                    "leaf couldn't set it in this file without breaking it (it defines simulator in a form leaf doesn't edit, or doesn't parse). Set `enabled = true` under [simulator] yourself, then run `leaf config check`",
-                ),
-            ));
-        }
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir).map_err(|error| (path.clone(), error))?;
         }
         // Written beside and renamed over, so a failed write (a full disk)
         // leaves the old file whole.
         let partial = target.with_extension(format!("toml.{}.tmp", std::process::id()));
-        let written = std::fs::write(&partial, updated)
-            .and_then(|()| std::fs::File::open(&partial)?.sync_all())
+        let written = std::fs::File::create(&partial)
+            .and_then(|mut file| {
+                // Set before the text, which can hold an API key, is written.
+                if let Ok(meta) = std::fs::metadata(&target) {
+                    file.set_permissions(meta.permissions())?;
+                }
+                io::Write::write_all(&mut file, updated.as_bytes())?;
+                file.sync_all()
+            })
             .and_then(|()| std::fs::rename(&partial, &target));
         if let Err(error) = written {
             let _ = std::fs::remove_file(&partial);
@@ -505,97 +556,94 @@ pub fn enable_simulator() -> Result<PathBuf, (PathBuf, io::Error)> {
     Ok(path)
 }
 
-/// Whether `text` parses as TOML with `simulator.enabled` true.
-fn simulator_enabled_in(text: &str) -> bool {
-    text.parse::<toml::Table>().is_ok_and(|table| {
-        table
-            .get("simulator")
-            .and_then(|simulator| simulator.get("enabled"))
-            .and_then(toml::Value::as_bool)
-            == Some(true)
-    })
+fn check_simulator_enabled(text: &str) -> Result<(), String> {
+    if !parse(text, |id| id == "sim")?.simulator.enabled {
+        return Err(
+            "leaf can't edit an inline simulator table. Set `enabled = true` yourself.".into(),
+        );
+    }
+    Ok(())
 }
 
-/// `text` with `enabled = true` in its `[simulator]` table: an `enabled`
-/// line there is replaced, else a top-level `simulator.enabled` line, else
-/// one is added to the table, else the table is appended.
+/// TOML spans identify the real table and value without rewriting keys, comments or strings.
 fn with_simulator_enabled(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let header = |line: &str| line.trim().starts_with('[');
-    // `simulator.enabled = …` before any table: a [simulator] table added
-    // after it would define simulator twice.
-    let top = lines
-        .iter()
-        .position(|line| header(line))
-        .unwrap_or(lines.len());
-    let dotted = |line: &str| {
-        line.split('=').next().is_some_and(|key| {
-            let parts: Vec<&str> = key.split('.').map(|part| unquoted(part.trim())).collect();
-            parts == ["simulator", "enabled"]
-        })
-    };
-    if let Some(index) = (0..top).find(|&index| dotted(lines[index])) {
-        let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
-        out[index] = "simulator.enabled = true".into();
-        let mut joined = out.join("\n");
-        joined.push('\n');
-        return joined;
-    }
-    let Some(start) = lines
-        .iter()
-        .position(|line| table_name(line).as_deref() == Some("simulator"))
-    else {
-        let mut out = text.to_owned();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("[simulator]\nenabled = true\n");
+    let mut out = text.to_owned();
+    let Ok(root) = toml::de::DeTable::parse(text) else {
         return out;
     };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| header(line))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
-    // The key however it's written: `enabled`, `"enabled"` or `'enabled'`.
-    let key =
-        |line: &str| line.split('=').next().map(|key| unquoted(key.trim())) == Some("enabled");
-    match (start + 1..end).find(|&index| key(lines[index])) {
-        Some(index) => out[index] = "enabled = true".into(),
-        None => out.insert(start + 1, "enabled = true".into()),
+    let root = root.into_inner();
+    let legacy = root.get("simulator");
+    let extensions = root.get("extensions");
+    let sim = extensions.and_then(|v| v.get_ref().get("sim"));
+    let table = if sim.is_some() && legacy.is_none_or(|v| v.get_ref().get("enabled").is_none()) {
+        if extensions.is_some_and(|v| text[v.span()].starts_with('{')) {
+            return out;
+        }
+        sim
+    } else {
+        legacy
+    };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Some(table) = table else {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        if !out.is_empty() {
+            out.push_str(newline);
+        }
+        out.push_str(&format!("[simulator]{newline}enabled = true{newline}"));
+        return out;
+    };
+    let span = table.span();
+    let source = &text[span.clone()];
+    if !table.get_ref().is_table() || source.starts_with('{') {
+        return out;
     }
-    let mut joined = out.join("\n");
-    joined.push('\n');
-    joined
-}
-
-/// The table a `[name]` header line opens, however it's spaced, quoted or
-/// commented (`[ simulator ]  # the pane`); None for any other line,
-/// including `[[array]]` headers.
-fn table_name(line: &str) -> Option<String> {
-    let line = line.split('#').next()?.trim();
-    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
-    if inner.starts_with('[') {
-        return None;
+    if let Some(enabled) = table.get_ref().get("enabled") {
+        if enabled.get_ref().as_bool() == Some(false) {
+            out.replace_range(enabled.span(), "true");
+        }
+    } else if source.starts_with('[') {
+        let end = text[span.end..]
+            .find(['\r', '\n'])
+            .map_or(text.len(), |offset| span.end + offset);
+        out.insert_str(end, &format!("{newline}enabled = true"));
+    } else {
+        let prefix = text[..span.end].rsplit('\n').next().unwrap_or_default();
+        let prefix = prefix.trim_start_matches('\u{feff}');
+        out.insert_str(
+            span.end - prefix.len(),
+            &format!("{prefix}.enabled = true{newline}"),
+        );
     }
-    Some(unquoted(inner.trim()).to_owned())
-}
-
-/// A TOML key or table name without its quotes, if it has them.
-fn unquoted(name: &str) -> &str {
-    name.strip_prefix('"')
-        .and_then(|name| name.strip_suffix('"'))
-        .or_else(|| {
-            name.strip_prefix('\'')
-                .and_then(|name| name.strip_suffix('\''))
-        })
-        .unwrap_or(name)
+    out
 }
 
 pub fn load() -> Result<Config, ConfigFailed> {
+    read(|_| false)
+}
+
+pub fn load_for(feature: crate::Feature) -> Result<Config, ConfigFailed> {
+    let state = crate::extstore::local().map_err(|cause| ConfigFailed {
+        path: default_path().unwrap_or_else(|| "~/.config/leaf/config.toml".into()),
+        cause,
+    })?;
+    read(settings_for(feature, |owner| state.installed(owner)))
+}
+
+fn settings_for(
+    feature: crate::Feature,
+    installed: impl Fn(crate::Feature) -> bool,
+) -> impl Fn(&str) -> bool {
+    use crate::Feature::{Diff, Git, Reader, Translate};
+    move |id| {
+        (id == feature.id() && installed(feature))
+            || (feature == Git && id == Diff.id() && installed(Diff))
+            || (feature == Reader && id == Translate.id() && Translate.enabled())
+    }
+}
+
+fn read(include: impl Fn(&str) -> bool) -> Result<Config, ConfigFailed> {
     let Some(path) = default_path() else {
         return Ok(Config::default());
     };
@@ -608,22 +656,137 @@ pub fn load() -> Result<Config, ConfigFailed> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(error) => return Err(failed(error.to_string())),
     };
-    let config: Config = toml::from_str(&text).map_err(|error| failed(error.to_string()))?;
-    config.reader.check().map_err(failed)?;
-    config.simulator.check().map_err(failed)?;
-    config.translate_engine().map_err(failed)?;
+    parse(&text, include).map_err(failed)
+}
+
+fn parse(text: &str, include: impl Fn(&str) -> bool) -> Result<Config, String> {
+    let config = parse_settings(text, include).map_err(|why| hide_source(text, why))?;
+    config.reader.check()?;
+    config.simulator.check()?;
+    config.translate_engine()?;
     if !(outline::SIDEBAR_MIN..=outline::SIDEBAR_MAX).contains(&config.outline.width) {
-        return Err(failed(format!(
+        return Err(format!(
             "outline.width must be from {} through {} columns; it is {}",
             outline::SIDEBAR_MIN,
             outline::SIDEBAR_MAX,
             config.outline.width
-        )));
+        ));
     }
-    config.keys.check_overlaps().map_err(failed)?;
-    check_agents(&config.agents).map_err(failed)?;
-    config.git.check().map_err(failed)?;
+    config.keys.check_overlaps()?;
+    check_agents(&config.agents)?;
+    config.git.check()?;
     Ok(config)
+}
+
+/// A TOML error quotes the line it is about, which in a file with translation
+/// settings can be the API key. Keeps where and why, and drops the quote.
+fn hide_source(text: &str, why: String) -> String {
+    if !text.contains("translate") {
+        return why;
+    }
+    match toml::from_str::<Config>(text) {
+        Err(error) => {
+            let line = error
+                .span()
+                .map(|span| text[..span.start].matches('\n').count() + 1);
+            match line {
+                Some(line) => format!("line {line}: {}", error.message()),
+                None => error.message().to_owned(),
+            }
+        }
+        Ok(_) => why,
+    }
+}
+
+fn native_table(id: &str) -> Option<&str> {
+    match id {
+        "sim" => Some("simulator"),
+        "reader" | "board" | "diff" | "plan" | "git" | "translate" => Some(id),
+        _ => None,
+    }
+}
+
+fn parse_settings(text: &str, include: impl Fn(&str) -> bool) -> Result<Config, String> {
+    let config: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+    if !config
+        .extensions
+        .keys()
+        .any(|id| include(id) && native_table(id).is_some())
+    {
+        return Ok(config);
+    }
+    let mut root = text.parse::<toml::Table>().map_err(|e| e.to_string())?;
+    for (id, value) in &config.extensions {
+        if !include(id) {
+            continue;
+        }
+        let Some(table) = native_table(id) else {
+            continue;
+        };
+        let settings = value
+            .as_table()
+            .ok_or_else(|| format!("extensions.{id} must be a table"))?;
+        let legacy = root
+            .entry(table)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| format!("{table} must be a table"))?;
+        for (key, value) in settings {
+            if legacy.insert(key.clone(), value.clone()).is_some() {
+                return Err(format!(
+                    "both {table}.{key} and extensions.{id}.{key} are set. Keep one definition."
+                ));
+            }
+        }
+    }
+    root.try_into().map_err(|e: toml::de::Error| e.to_string())
+}
+
+pub fn check() -> Result<(), String> {
+    let state = crate::extstore::local()?;
+    let config = read(|id| crate::builtin::find(id).is_some_and(|f| state.installed(f)))
+        .map_err(|e| e.to_string())?;
+    if let Some(engine) = config.translate_engine()?
+        && let Some(name) = engine.missing_key(|name| std::env::var(name).ok())
+    {
+        // Someone may have put the key itself where the name goes, so only
+        // what looks like a variable's name is printed.
+        let name = if name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            name
+        } else {
+            "the variable named in `translate.key_env`"
+        };
+        eprintln!(
+            "leaf: {name} isn't set, so translation has no API key. Set it, then run `leaf config check`."
+        );
+    }
+    for (id, value) in &config.extensions {
+        if !crate::extmanifest::valid_id(id) || !value.is_table() {
+            return Err(format!(
+                "use an extension table such as [extensions.clock], not `extensions.{}`.",
+                id.escape_debug()
+            ));
+        }
+        if let Some(package) = state.packages.get(id) {
+            package.manifest.resolve(Some(value))?;
+        } else if let Some(feature) = crate::builtin::find(id)
+            && state.installed(feature)
+        {
+            if native_table(id).is_none() && value.as_table().is_some_and(|t| !t.is_empty()) {
+                return Err(format!(
+                    "extensions.{id} has no settings. Run `leaf extension info {id}`."
+                ));
+            }
+        } else {
+            eprintln!(
+                "leaf: {id} isn't installed. Settings under [extensions.{id}] are kept but not in use."
+            );
+        }
+    }
+    Ok(())
 }
 
 impl KeysConfig {
@@ -655,7 +818,173 @@ impl KeysConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, simulator_enabled_in, table_name, with_simulator_enabled};
+    use super::{
+        Config, Page, Viewer, check_simulator_enabled, parse, settings_for, with_simulator_enabled,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn extension_settings_use_the_original_types_and_do_not_replace_legacy_values() {
+        let text = "[reader]\nmax_width=83\n[extensions.reader]\nmax_image_rows=19\n[extensions.diff]\nwrap=true\n[extensions.clock]\nformat='12h'\n";
+        let config = super::parse(text, |_| true).unwrap();
+        assert_eq!(config.reader.max_width, 83);
+        assert_eq!(config.reader.max_image_rows, 19);
+        assert!(config.diff.wrap);
+        assert_eq!(config.extensions["clock"]["format"].as_str(), Some("12h"));
+        assert!(
+            super::parse(&text.replace("max_image_rows", "max_width"), |_| true)
+                .unwrap_err()
+                .contains("extensions.reader.max_width")
+        );
+        let bad = "[extensions.board]\nforeground=7";
+        assert!(super::parse(bad, |_| true).is_err());
+        assert!(super::parse(bad, |id| id == "reader").is_ok());
+    }
+
+    #[test]
+    fn shared_views_ignore_uninstalled_settings_but_check_disabled_ones() {
+        use crate::Feature::{Diff, Reader};
+
+        let text = "[reader]\nmax_width=92\n[diff]\nwrap=true\n\
+                    [extensions.reader]\nmax_image_rows=0\n[extensions.diff]\nlayout='sideways'\n";
+        let mut state = crate::extstore::State::default();
+        for feature in [Reader, Diff] {
+            let config = super::parse(text, settings_for(feature, |f| f != feature)).unwrap();
+            assert_eq!(config.reader.max_width, 92);
+            assert_eq!(config.reader.max_image_rows, super::DEFAULT_MAX_IMAGE_ROWS);
+            assert!(config.diff.wrap);
+            assert_eq!(config.diff.layout, None);
+            assert!(config.extensions.contains_key(feature.id()));
+
+            state.disabled.insert(feature.id().into());
+            assert!(!state.enabled(feature));
+            assert!(super::parse(text, settings_for(feature, |f| state.installed(f))).is_err());
+        }
+    }
+
+    #[test]
+    fn git_uses_installed_diff_settings_and_rejects_duplicate_legacy_keys() {
+        use crate::Feature::{Diff, Git};
+
+        let text = "[[extensions.git.commands]]\nname='lint'\nrun='make lint'\n\
+                    [extensions.diff]\nlayout='inline'\nwrap=true\nauto_refresh=false\n";
+        let mut state = crate::extstore::State::default();
+        state.disabled.insert(Diff.id().into());
+        let installed = |f| state.installed(f);
+        let config = super::parse(text, settings_for(Git, installed)).unwrap();
+        assert_eq!(config.git.commands[0].name, "lint");
+        assert_eq!(config.diff.layout, Some(crate::diffview::Layout::Inline));
+        assert!(config.diff.wrap);
+        assert!(!config.diff.auto_refresh);
+
+        let duplicate = format!("[diff]\nwrap=false\n{text}");
+        let error = super::parse(&duplicate, settings_for(Git, installed)).unwrap_err();
+        assert!(error.contains("extensions.diff.wrap"), "{error}");
+        let config = super::parse(&duplicate, settings_for(Git, |f| f != Diff)).unwrap();
+        assert_eq!(config.git.commands[0].name, "lint");
+        assert_eq!(config.diff.layout, None);
+        assert!(!config.diff.wrap);
+        assert!(config.diff.auto_refresh);
+    }
+
+    #[test]
+    fn simulator_setup_does_not_edit_table_names_inside_strings() {
+        let note = "[extensions.clock]\nnote = '''\n[extensions.sim]\nenabled = false\n'''\n";
+        let after =
+            with_simulator_enabled(&format!("{note}[extensions.sim]\nenabled=false # false"));
+        assert_eq!(
+            after,
+            format!("{note}[extensions.sim]\nenabled=true # false")
+        );
+        check_simulator_enabled(&after).unwrap();
+    }
+
+    #[test]
+    fn simulator_setup_respects_its_extension_namespace() {
+        for before in [
+            "[extensions.sim]\nenabled = false\nflat = true\n",
+            "extensions.sim.enabled = false\n",
+            "[extensions . sim] # pane\r\n  'enabled'  = false # keep\r\n",
+            "[ 'extensions' . \"sim\" ]\n\"enabled\"=false",
+            "\"extensions\" . 'sim' . enabled=false  # pane\n",
+            "[extensions]\n  sim.\"enabled\" = false\n",
+            "[simulator]\nenabled=false\n[extensions.sim]\nflat=true\n",
+        ] {
+            let after = with_simulator_enabled(before);
+            assert_eq!(after, before.replace("false", "true"));
+            check_simulator_enabled(&after).unwrap();
+            assert_eq!(with_simulator_enabled(&after), after);
+        }
+    }
+
+    #[test]
+    fn simulator_setup_adds_a_missing_key_without_redefining_a_table() {
+        for (before, after) in [
+            (
+                "[extensions . 'sim'] # pane\r\nflat=true\r\n",
+                "[extensions . 'sim'] # pane\r\nenabled = true\r\nflat=true\r\n",
+            ),
+            (
+                "extensions.\"sim\".flat=true\n",
+                "extensions.\"sim\".enabled = true\nextensions.\"sim\".flat=true\n",
+            ),
+            (
+                "[extensions]\nsim.flat=true",
+                "[extensions]\nsim.enabled = true\nsim.flat=true",
+            ),
+        ] {
+            assert_eq!(with_simulator_enabled(before), after);
+            check_simulator_enabled(after).unwrap();
+        }
+    }
+
+    #[test]
+    fn simulator_setup_checks_the_merged_settings_even_when_already_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for section in ["simulator", "extensions.sim"] {
+            for enabled in [false, true] {
+                for (setting, cause) in [
+                    ("screen_off_timeout=2147484", "screen_off_timeout"),
+                    ("scrcpy_args=['control=false']", "leaf manages"),
+                ] {
+                    let before = format!("[{section}]\nenabled = {enabled}\n{setting}\n");
+                    std::fs::write(&path, &before).unwrap();
+                    let (_, error) = super::enable_simulator_at(path.clone()).unwrap_err();
+                    assert!(error.to_string().contains(cause), "{error}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+                }
+            }
+        }
+        let mixed = "[simulator]\nenabled = true\n[extensions.sim]\nscreen_off_timeout=2147484\n";
+        std::fs::write(&path, mixed).unwrap();
+        let (_, error) = super::enable_simulator_at(path.clone()).unwrap_err();
+        assert!(error.to_string().contains("screen_off_timeout"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mixed);
+
+        let valid =
+            "[simulator]\nscreen_off_timeout=2147483\n[extensions.sim]\nenabled=false # pane\n";
+        std::fs::write(&path, valid).unwrap();
+        super::enable_simulator_at(path.clone()).unwrap();
+        super::enable_simulator_at(path.clone()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            valid.replace("false", "true")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simulator_setup_keeps_who_may_read_the_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[simulator]\nenabled = false\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::enable_simulator_at(path.clone()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn git_commands_need_a_name_a_command_and_a_real_key() {
@@ -723,15 +1052,22 @@ mod tests {
 
     #[test]
     fn table_headers_are_read_however_written() {
-        assert_eq!(table_name("[simulator]").as_deref(), Some("simulator"));
+        for header in [
+            "[simulator]",
+            "  [ simulator ]  # the pane",
+            "['simulator']",
+        ] {
+            let after = with_simulator_enabled(&format!("{header}\n"));
+            assert_eq!(after, format!("{header}\nenabled = true\n"));
+            check_simulator_enabled(&after).unwrap();
+        }
         assert_eq!(
-            table_name("  [ simulator ]  # the pane").as_deref(),
-            Some("simulator")
+            with_simulator_enabled("[keys.reader]\n"),
+            "[keys.reader]\n\n[simulator]\nenabled = true\n"
         );
-        assert_eq!(table_name("['simulator']").as_deref(), Some("simulator"));
-        assert_eq!(table_name("[keys.reader]").as_deref(), Some("keys.reader"));
-        assert_eq!(table_name("[[simulator]]"), None);
-        assert_eq!(table_name("enabled = true"), None);
+        for invalid in ["[[simulator]]", "enabled = true"] {
+            assert!(check_simulator_enabled(&with_simulator_enabled(invalid)).is_err());
+        }
     }
 
     #[test]
@@ -752,7 +1088,7 @@ mod tests {
         // However the key is written, it's replaced, not duplicated.
         for key in ["\"enabled\"", "'enabled'", "enabled"] {
             let updated = with_simulator_enabled(&format!("[simulator]\n{key} = false\n"));
-            assert_eq!(updated, "[simulator]\nenabled = true\n", "{key}");
+            assert_eq!(updated, format!("[simulator]\n{key} = true\n"), "{key}");
         }
         // However the header is written, the one table is edited.
         for header in [
@@ -780,11 +1116,16 @@ mod tests {
             updated,
             "simulator.enabled = true\n[reader]\nmax_width = 90\n"
         );
-        assert!(simulator_enabled_in(&updated));
-        // Line edits can't reach into an inline table: the result doesn't
-        // parse, so enable_simulator leaves the file alone.
-        let inline = with_simulator_enabled("simulator = { enabled = false }\n");
-        assert!(!simulator_enabled_in(&inline));
+        check_simulator_enabled(&updated).unwrap();
+        for inline in [
+            "simulator = { enabled = false }\n",
+            "extensions.sim = { enabled = false }\n",
+            "[extensions]\nsim = { flat = true }\n",
+            "extensions = { sim.enabled = false }\n",
+        ] {
+            assert_eq!(with_simulator_enabled(inline), inline);
+            assert!(check_simulator_enabled(inline).is_err());
+        }
     }
     use crate::diffkeys::DiffAction;
     use crate::readerkeys::ReaderAction;
@@ -966,6 +1307,17 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_file_with_translation_settings_does_not_quote_the_key() {
+        for text in [
+            "[translate]\nto = \"French\"\nkey = \"FAKE-KEY",
+            "[translate]\nto = \"French\"\nkeey = \"FAKE-KEY\"",
+        ] {
+            let why = super::parse(text, |_| false).unwrap_err();
+            assert!(why.contains("line 3") && !why.contains("FAKE-KEY"), "{why}");
+        }
+    }
+
+    #[test]
     fn translate_is_off_until_its_table_is_set_and_a_bad_one_is_refused() {
         let none: Config = toml::from_str("").unwrap();
         assert_eq!(none.translate_engine(), Ok(None));
@@ -983,5 +1335,43 @@ mod tests {
         let config: Config = toml::from_str("[reader]\nmax_image_rows = 0").unwrap();
         let error = config.reader.check().unwrap_err();
         assert!(error.contains("reader.max_image_rows"), "{error}");
+    }
+
+    #[test]
+    fn pdf_and_html_open_in_the_reader_unless_set_to_the_browser() {
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.reader.viewer(Page::Pdf), Viewer::Reader);
+        assert_eq!(default.reader.viewer(Page::Html), Viewer::Reader);
+        let config: Config = toml::from_str("[reader]\npdf = \"browser\"").unwrap();
+        assert_eq!(config.reader.viewer(Page::Pdf), Viewer::Browser);
+        assert_eq!(config.reader.viewer(Page::Html), Viewer::Reader);
+        let config = parse("[extensions.reader]\nhtml = \"browser\"", |id| {
+            id == "reader"
+        })
+        .unwrap();
+        assert_eq!(config.reader.viewer(Page::Html), Viewer::Browser);
+    }
+
+    #[test]
+    fn a_viewer_other_than_reader_or_browser_is_reported() {
+        let why = parse("[reader]\npdf = \"chrome\"", |_| false).unwrap_err();
+        assert!(why.contains("reader") && why.contains("browser"), "{why}");
+    }
+
+    #[test]
+    fn pages_are_told_apart_by_extension_in_any_case() {
+        for (name, page) in [
+            ("a.pdf", Some(Page::Pdf)),
+            ("A.PDF", Some(Page::Pdf)),
+            ("a.html", Some(Page::Html)),
+            ("a.HTM", Some(Page::Html)),
+            ("a.xhtml", Some(Page::Html)),
+            ("a.xht", Some(Page::Html)),
+            ("a.md", None),
+            ("pdf", None),
+            ("a.pdf.txt", None),
+        ] {
+            assert_eq!(Page::of(Path::new(name)), page, "{name}");
+        }
     }
 }

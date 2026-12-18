@@ -1,19 +1,20 @@
 # leaf
 
-leaf is a terminal reader (PDF, EPUB, Markdown, HTML, Office files, pictures, web articles), a diff and pull request reviewer, a whiteboard, and a set of tools agents use to hand work to a person. In Rex on macOS it also opens a WebKit browser and an iOS Simulator in a pane. It's one Rust binary, `leaf` (crate `leaf-reader`, edition 2024), with native macOS helpers written in Swift and a Lua plugin for Rex.
+leaf is a terminal reader (PDF, EPUB, Markdown, HTML, Office files, pictures, web articles), a diff and pull request reviewer, a whiteboard, and a set of tools agents use to hand work to a person. In Rex on macOS it also opens a WebKit browser and an iOS Simulator in a pane. The Rust crate `leaf-reader` (edition 2024) builds the portable `leaf` or a host and separate built-in extensions, with native macOS helpers written in Swift and a Lua plugin for Rex.
 
 This is a Rust project. Don't use Bun, Node or npm for it. The only JavaScript is the website in `site/`.
 
 ## Where things are
 
-- `src/main.rs`: the command line. Each subcommand dispatches from here, and the top-level usage text lives here.
-- `src/*.rs`: one module per concept, flat. The biggest are the views: `viewer.rs` (reader), `diffview.rs`, `prview.rs`, `boardview.rs`, `planview.rs`. Each view's keys are in a `*keys.rs` beside it.
+- `src/main.rs` and `src/core.rs` start the portable and modular builds. `src/lib.rs` registers the PDF and model backends. `src/app.rs` owns dispatch and top-level usage. `src/native.rs` connects native entry points. A provider uses `crate::executable()` to start the host again.
+- `extensions/builtin/mod.rs`: the registry of first-party features, commands, platforms, providers and file routes. Their views and keys are in `extensions/builtin/<id>/`. Shared modules stay in `src/`.
+- `src/extension.rs`, `src/extension/picker.rs`, `src/extstore.rs`, `src/extmanifest.rs`, `src/extcatalog.rs`, `src/extview.rs`: extension commands, picker, local state, settings schema, signed catalog and text views. Community contributions go in `extensions/community/<id>/`. See `extensions/README.md`. Never run a contributed program as part of listing or validation.
 - `src/config.rs` and `src/keymap.rs`: `config.toml`, and the key tables every view can rebind.
-- `src/*.swift`, `src/browser/`, `src/duo-hinge.m`: the macOS helpers. `build.rs` compiles them (see below), and `src/helper.rs` unpacks them at run time.
-- `src/simulator.rs`, `src/simsnap.rs`, `src/simmodels.rs`: `leaf sim`. `src/simagent.swift` is the helper side of agent driving.
+- `src/*.swift`, `src/browser/`, `src/duo-hinge.m`: the macOS helpers. `crates/leaf-assets/build.rs` compiles them (see below), and `src/helper.rs` unpacks them at run time.
+- `extensions/builtin/sim/`: `leaf sim`. `src/simagent.swift` is the helper side of agent driving.
 - `lua/leaf/init.lua`: Rex's command palette actions. `src/plugin.rs` embeds and installs it.
 - `skills/*/SKILL.md`: the skills leaf installs for coding agents. `src/skills.rs` embeds them.
-- `completions/_leaf`, `completions/leaf.fish`: shell completions, written by hand.
+- `completions/_leaf`, `completions/leaf.fish`, `completions/leaf.nu`, `completions/leaf.ps1`: shell completions, written by hand.
 - `tests/`: integration tests. Most tests are unit tests inside each module.
 - `site/`: leaf.dipxsy.app, a Cloudflare Worker with static files. It's excluded from the crate.
 - `vendor/`: third-party files leaf embeds (React Grab, syntax highlight queries). Don't edit them.
@@ -21,16 +22,18 @@ This is a Rust project. Don't use Bun, Node or npm for it. The only JavaScript i
 ## Checking a change
 
 ```sh
-cargo fmt
-cargo clippy --all-targets   # add no new warnings; a few old ones exist
-cargo test
+cargo fmt --all
+cargo clippy --workspace --all-targets   # add no new warnings; a few old ones exist
+cargo test --locked --workspace
 ```
 
-CI runs only `cargo build --locked` on pull requests. `cargo test --locked` runs at release time, so a broken test surfaces late. Run the tests yourself.
+CI builds the portable binary, checks the modular commands and tests the extension modules on pull requests. The full `cargo test --locked --workspace` runs at release time. Run it yourself. For extension changes also run `cargo check --locked --no-default-features --features packages --bins` and `luac -p lua/leaf/init.lua`.
+
+For Models changes on Linux or macOS, also run `cargo check --locked --no-default-features --features packages,models --bin leaf-models`. The minimal build skips this provider.
 
 Swift and Objective-C:
 
-- `build.rs` compiles the helpers with `xcrun swiftc`. Locally, a failed compile is only a cargo warning ("…failed to compile; it will be unavailable in this build"), and leaf then ships without that pane. In CI it fails the build. After editing a `.swift` file, look for that warning, or typecheck directly:
+- `crates/leaf-assets/build.rs` compiles the helpers with `xcrun swiftc`. Locally, a failed compile is only a cargo warning ("…failed to compile; it will be unavailable in this build"), and leaf then ships without that pane. In CI it fails the build. After editing a `.swift` file, look for that warning, or typecheck directly:
 
   ```sh
   xcrun swiftc -swift-version 5 -target arm64-apple-macos13.0 -parse-as-library -typecheck src/pane.swift src/rex-layout.swift src/scrcpy.swift src/simulator.swift src/simagent.swift src/pane-output.swift src/sim-surface.swift
@@ -54,7 +57,7 @@ leaf builds for macOS (arm64, x86_64) and Linux (x86_64, arm64). Code that only 
 
 ## Writing
 
-The README, CHANGELOG, skills, messages and comments share one voice:
+The README, `docs/`, CHANGELOG, skills, messages and comments share one voice:
 
 - Plain, concrete words and short sentences, in the present tense.
 - Say what something does, not how it feels. No marketing words.
@@ -66,18 +69,18 @@ Match the surrounding text before adding to it.
 ## When you add…
 
 - **A subcommand:**
-  1. Add it to the dispatch and usage text in `main.rs`, or in its module's `USAGE`.
-  2. Add it to both completion files.
-  3. Add it to the README.
+  1. Add it to its feature in `extensions/builtin/mod.rs`, its dispatch and the usage text in `src/app.rs` or its module's `USAGE`. Reserve the name in `.github/extension-catalog.py`.
+  2. Add it to all four completion files.
+  3. Add it to its page in `docs/`, and to the README's command list if it's a main command.
   4. If agents use it, add it to the matching skill.
   5. Add a CHANGELOG entry.
 - **A key:** add it to the view's `actions!` table, with its default keys and what it does. `leaf config keys`, the help screens and `config.toml` pick it up from there.
 - **A setting:**
   1. Add a field with a serde default in `config.rs`.
   2. Validate it in `config::load`, so `leaf config check` reports a bad value.
-  3. Document it in the README's Configuration section.
+  3. Document it in `docs/configuration.md`.
 - **A skill:**
-  1. Write `skills/<name>/SKILL.md`, and list it in `SKILLS` in `src/skills.rs` and in the skill names in `src/hook.rs`.
+  1. Write `skills/<name>/SKILL.md`, and list it in `SKILLS` in `src/skills.rs` and in the skill names in `extensions/builtin/agents/hook.rs`.
   2. Make sure the front matter is valid YAML. A `: ` inside the description breaks it.
   3. Know that installed copies carry a stamp, so an edit reaches people's agents with the next release.
 - **A Rex palette action** goes in `lua/leaf/init.lua`. When the Lua needs to know something leaf decides (a setting, a list), have it ask `leaf` through `rex.exec`, as `leaf config --simulator` does. Don't reimplement Rust logic in Lua.
@@ -102,7 +105,7 @@ Match the surrounding text before adding to it.
   - Describe the behavior from their side, with keys and commands in backticks and the PR number, such as `(#87)`.
   - leaf shows these notes in its "What's new" dialog (`src/news.rs`).
   - A test requires a section for the current version.
-- Release only when asked; the steps are in the README's Development section.
+- Release only when asked; the steps are in `docs/development.md`.
 - The site deploys with `wrangler deploy` from `site/`. It's production, so ask first.
 
 ## Git

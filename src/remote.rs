@@ -86,7 +86,7 @@ impl Command {
             ("voice", false) if is_voice_name(rest) => Ok(Command::Voice(rest.to_owned())),
             ("ask", _) => Ok(Command::Ask(rest.to_owned())),
             _ => Err(format!(
-                "Rex sent \"{line}\", which this leaf doesn't know; update it with cargo install leaf-reader"
+                "Rex sent \"{line}\", which this leaf doesn't know; update it with cargo install leaf-reader --locked --git https://github.com/DeepanshuMishraa/leaf"
             )),
         }
     }
@@ -272,12 +272,18 @@ pub fn state() -> String {
     } else {
         ""
     };
-    let simulator = if crate::config::load().is_ok_and(|config| config.simulator.enabled) {
+    let simulator = if crate::Feature::Sim.enabled()
+        && crate::config::load_for(crate::Feature::Sim).is_ok_and(|config| config.simulator.enabled)
+    {
         " simulator"
     } else {
         ""
     };
-    format!("{open} {}{bar}{simulator}", ui.as_str())
+    let extensions = crate::extension::palette_revision();
+    format!(
+        "{open} {}{bar}{simulator} extensions:{extensions}",
+        ui.as_str()
+    )
 }
 
 fn inside_rex() -> bool {
@@ -309,11 +315,9 @@ mod tests {
         assert_eq!(Command::parse("ask"), Ok(Command::Ask(String::new())));
         assert!(Command::parse("voice").is_err());
         assert!(Command::parse("voice ../../etc").is_err());
-        assert!(
-            Command::parse("dance")
-                .unwrap_err()
-                .contains("cargo install leaf-reader")
-        );
+        assert!(Command::parse("dance").unwrap_err().ends_with(
+            "cargo install leaf-reader --locked --git https://github.com/DeepanshuMishraa/leaf"
+        ));
     }
 
     #[test]

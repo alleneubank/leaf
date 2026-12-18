@@ -14,6 +14,8 @@ Register-ArgumentCompleter -Native -CommandName leaf -ScriptBlock {
         'plan'       = 'Review a plan block by block and send a verdict'
         'review'     = 'Review changes file by file and send a verdict'
         'agent'      = 'Set up agents, skills and plan review hooks'
+        'extension'  = 'Manage built-in and community extensions'
+        'config'     = 'Show where settings live, check them, or print examples'
         'browser'    = 'Open Terminal Browser in this pane'
         'board'      = 'Draw on a whiteboard with the agent'
         'whiteboard' = 'Draw on a whiteboard with the agent'
@@ -53,6 +55,8 @@ Register-ArgumentCompleter -Native -CommandName leaf -ScriptBlock {
 
     $flags = @{
         'open'       = [ordered]@{
+            '--browser'      = 'Open the file in leaf browser'
+            '--reader'       = 'Open the file in the reader'
             '--database-url' = 'Open the PostgreSQL URL in DATABASE_URL'
             '--model'        = 'Open a local file as a 3D model on macOS or Linux'
             '--type'         = 'Read the file in this format, whatever its name'
@@ -86,7 +90,7 @@ Register-ArgumentCompleter -Native -CommandName leaf -ScriptBlock {
     $sub = if ($words.Count -gt 1) { $words[1] } else { $null }
     $prev = $words[-1]
     # The words after the subcommand, so `leaf agent setup` sees `setup`.
-    $rest = if ($words.Count -gt 2) { @($words[2..($words.Count - 1)]) } else { @() }
+    $rest = @($words | Select-Object -Skip 2)
 
     $result = { param($text, $tip) [System.Management.Automation.CompletionResult]::new($text, $text, 'ParameterValue', $tip) }
     $matching = { param($items) $items | Where-Object { $_ -like "$wordToComplete*" } }
@@ -94,6 +98,67 @@ Register-ArgumentCompleter -Native -CommandName leaf -ScriptBlock {
     if ($null -eq $sub) {
         foreach ($name in $commands.Keys) {
             if ($name -like "$wordToComplete*") { & $result $name $commands[$name] }
+        }
+        try {
+            $items = leaf extension list --installed --json 2>$null | ConvertFrom-Json -ErrorAction Stop
+        } catch { return }
+        foreach ($item in $items) {
+            if ($item.kind -eq 'community' -and $item.installed -and $item.enabled -and
+                $item.id -cmatch '^[a-z][a-z0-9-]{0,63}$' -and $item.id -like "$wordToComplete*") {
+                & $result $item.id 'Community extension'
+            }
+        }
+        return
+    }
+
+    if ($sub -eq 'open' -and $rest.Count -eq 0 -and 'extensions' -like "$wordToComplete*") {
+        & $result 'extensions' 'Find and manage extensions'
+        [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete)
+        return
+    }
+
+    if ($sub -eq 'extension') {
+        if ($rest.Count -eq 0) {
+            & $matching @('list', 'info', 'install', 'run', 'disable', 'enable', 'remove', 'update', 'rollback', 'cleanup', 'profile', 'check', 'manage') |
+                ForEach-Object { & $result $_ 'Extension command' }
+            return
+        }
+        $action = $rest[0]
+        if ($action -eq 'list' -or $wordToComplete -like '-*') {
+            $options = switch ($action) {
+                'list' {
+                    '--json'
+                    if ($rest -notcontains '--repair') { '--installed', '--offline' }
+                    if ($rest -notcontains '--installed' -and $rest -notcontains '--offline') { '--repair' }
+                }
+                'info' { '--offline' }
+                { $_ -in 'install', 'update' } { '--yes' }
+            }
+            & $matching $options | ForEach-Object {
+                [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', "Extension $action")
+            }
+            return
+        }
+        if ($rest.Count -ne 1) { return }
+        if ($action -eq 'profile') {
+            & $matching @('standard', 'reader', 'custom') | ForEach-Object { & $result $_ 'Extension profile' }
+            return
+        }
+        if ($action -in 'install', 'check') {
+            [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) |
+                Where-Object { $_.ResultType -eq 'ProviderContainer' }
+        }
+        if ($action -notin 'info', 'install', 'run', 'disable', 'enable', 'remove', 'update', 'rollback') { return }
+        $scope = if ($action -in 'install', 'info') { '--offline' } else { '--installed' }
+        try {
+            $items = leaf extension list $scope --json 2>$null | ConvertFrom-Json -ErrorAction Stop
+        } catch { return }
+        foreach ($item in $items) {
+            if ($action -eq 'install' -and $item.kind -eq 'builtin' -and $item.status -ne 'available') { continue }
+            if ($action -eq 'run' -and ($item.kind -ne 'community' -or !$item.enabled -or !$item.installed)) { continue }
+            if ($item.id -cmatch '^[a-z0-9][-a-z0-9_.]*$' -and $item.id -like "$wordToComplete*") {
+                & $result $item.id 'Extension'
+            }
         }
         return
     }
@@ -128,7 +193,7 @@ Register-ArgumentCompleter -Native -CommandName leaf -ScriptBlock {
                 [System.Management.Automation.CompletionResult]::new('--yes', '--yes', 'ParameterName', 'Write without asking')
                 [System.Management.Automation.CompletionResult]::new('--dry-run', '--dry-run', 'ParameterName', 'Show what would change without writing')
             } elseif ($rest[0] -eq 'skill' -and $rest.Count -eq 1) {
-                & $matching @('leaf', 'leaf-plan', 'leaf-review') | ForEach-Object { & $result $_ 'Skill' }
+                & $matching @('leaf', 'leaf-plan', 'leaf-review', 'leaf-config', 'leaf-sim', 'leaf-design', 'leaf-extensions') | ForEach-Object { & $result $_ 'Skill' }
             }
         }
         { $_ -in 'rex', 'plugin' } {
@@ -141,6 +206,14 @@ Register-ArgumentCompleter -Native -CommandName leaf -ScriptBlock {
             if ($rest.Count -eq 0) {
                 & $matching @('bar') | ForEach-Object { & $result $_ 'The built-in WebKit address bar' }
                 & $matching @('setup') | ForEach-Object { & $result $_ 'Offer to install Terminal Browser' }
+            }
+        }
+        'config' {
+            if ($rest.Count -eq 0) {
+                & $matching @('path') | ForEach-Object { & $result $_ 'Where settings live' }
+                & $matching @('check') | ForEach-Object { & $result $_ 'Whether settings read' }
+                & $matching @('keys') | ForEach-Object { & $result $_ 'Print every key table' }
+                & $matching @('translate') | ForEach-Object { & $result $_ 'Print an example [translate] table' }
             }
         }
         'font' { if ($rest.Count -eq 0) { & $matching @('list', 'select', 'reset') | ForEach-Object { & $result $_ 'Font action' } } }

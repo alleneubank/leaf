@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- The Markdown reader renders local and inline SVGs at the displayed width, up to the existing size limit (#199).
+- `[reader] pdf = "browser"` and `[reader] html = "browser"` in `config.toml` open local PDF and HTML files in `leaf browser`, which keeps tables, columns and page layout, instead of the reader. `leaf <file>`, `leaf open <file>`, the home screen and **Leaf: Open Document…** in Rex follow them. `leaf open --browser FILE` and `leaf open --reader FILE` pick the viewer for one file. A Rex pane comes back in the same viewer after a restart, and `leaf rex install` trusts the flag forms (#197).
+- A clean `cargo build` compiles the app alongside the PDF and 3D libraries. To install from source, run `cargo install leaf-reader --locked --git https://github.com/DeepanshuMishraa/leaf` (#191).
+- Rex uses the remote host's Cargo registry by default. Set `LEAF_REX_INSTALL_SOURCE=github-first` on the host to try the latest release tag first, or `LEAF_REX_INSTALL_SOURCE=none` to prevent automatic installs (#191).
+- `leaf open` recognizes Ogre models in `.mesh.xml` files and leaves other XML in Reader. Use `leaf open --model FILE` to select Models yourself (#191).
+- A community extension can list `[[prompts]]` in `extension.toml`. Its Rex action asks each question in the palette with `rex.ui.input`, or `rex.ui.pick` when it has `choices`, and passes each answer as `--<name> <answer>`.
+- A community extension can send `progress` (0 to 100) beside `text`. In a Rex pane its view reports Program Status (OSC 7501) as `leaf/extension`: working with that progress, then done or error. Rex shows it on the tab, in the sidebar's activity and in notifications.
+- The optional `ytdl` community extension downloads a YouTube video as mp4 or mp3, whole or a clip, with yt-dlp and ffmpeg. **Leaf: Ytdl** asks for the URL, start, end and format.
+- `leaf config translate` prints a `[translate]` table to copy. In the reader, `w` and the `?` help screen name it when translation isn't set up, and `leaf config check` warns when the `key_env` variable holds nothing (#194).
+- `[translate]` takes `key`: the API key itself, or `$NAME` to read it from an environment variable. `key_env` still works. Remove a written-out key before you share `config.toml`. Errors in a file with translation settings name the line without quoting it. `leaf sim install` keeps the permissions of `config.toml` when it edits it (#195).
+
+## 0.22.0
+
+- Leaf panes come back after the Rex server restarts. Every view reports how to open it again with Program Resume (OSC 7577), including community commands, and quitting clears the report. `leaf review`, `leaf plan`, agent commands and commands that change something don't come back. `leaf rex install` adds Rex trust rules for the common commands. Add `resume = false` to its `setup` call to leave them out, and updates keep it (#190).
+- Search the [Leaf guides](https://leaf.dipxsy.app/docs) and use **Copy prompt** to give an AI assistant the full guide. The site follows your device’s light or dark theme.
+- Browse screenshots and commands at [leaf.dipxsy.app](https://leaf.dipxsy.app/). Search [Rex plugin actions](https://leaf.dipxsy.app/#rex) to open their guides. The [extensions section](https://leaf.dipxsy.app/#extensions) shows `leaf extension manage` and the optional Clock example.
+- Installing a community extension adds a command and a Rex action, such as `leaf clock` and **Leaf: Clock**. Use `leaf open clock` for a file with the same name. `leaf open extensions` opens the manager (#188).
+- `leaf agent setup` installs the `leaf-extensions` skill. It shows coding agents how to write, test and submit a community command. `leaf agent skill leaf-extensions` prints it (#188).
+- `leaf extension manage` lets you search, disable and enable built-in tools. New installs include all supported tools by default. Set `LEAF_PROFILE=reader` for just the reader or `LEAF_PROFILE=custom` to start empty. You can remove separate tools without deleting your settings or documents (#187).
+- Install community commands from a folder or the signed catalog. Run `leaf extension run clock` to open the Clock example after installing it. Settings go in `[extensions.clock]` in `config.toml`. In Rex, **Leaf: Manage Extensions…** and **Leaf: Run Extension…** use the session host (#187).
+- Use `leaf extension list --repair` to replace a damaged catalog with a verified download. If Leaf saves an install or removal but can't delete an old program, `leaf extension cleanup` retries the deletion (#187).
+- Leaf finishes an interrupted host upgrade on the next start. If an older copy was waiting to install a built-in tool, it asks you to retry with the new copy. Switching profiles through the installer also updates the Rex palette (#187).
+- If another pane is busy saving a selection, Reader still copies the text. `leaf ask` uses just that passage instead of sending context from an earlier copy (#187).
+- Option+← and Option+→ pan a zoomed picture or page on macOS keyboards that send them as `alt+b` and `alt+f`. The reader binds `alt+b` to `pan_left` and `alt+f` to `pan_right`, beside `alt+left` and `alt+right`, so Option+→ no longer opens Find there (#185).
 - `leaf plan` draws Mermaid diagrams, as the reader does, when `bun` or `node` is installed and the terminal shows Kitty graphics. A diagram takes the pane's width, up to the most it can be drawn sharp at, and runs as tall as that makes it. Its colors follow the theme. The cursor stops on a diagram as one line, and `c` comments on its source lines; notes on its lines show under it. `B` comments on the block. `m` shows every diagram's source again, so `V`, `c`, `x` and `r` work on single lines, and `o` opens the block's diagram in the reader to zoom (`q` comes back). Other terminals show the source as before (#183, #184).
 
 ## 0.21.3
